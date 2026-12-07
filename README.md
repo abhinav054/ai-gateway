@@ -1,5 +1,15 @@
 # AI Gateway
 
+Gateway routes may specify `models`, a list of case-sensitive model name patterns
+such as `["claude-*"]`. Matching routes take precedence over the configured
+`default_route`; if no default is set, routes without patterns handle unmatched
+requests. A request with no eligible route receives a 503. An explicit
+`x-llm-route` header overrides model selection. Existing configurations with no
+model patterns retain their original routing behavior. For OpenAI-compatible
+Claude chat requests, select provider `anthropic`, base URL
+`https://api.anthropic.com`, and an Anthropic API key. Anthropic's OpenAI
+compatibility API has feature limitations; it is not the native Messages API.
+
 OpenAI-compatible Python gateway. Clients use a gateway-issued key with the OpenAI SDK, and the gateway forwards requests to OpenAI using your real `OPENAI_API_KEY`.
 
 ## Setup

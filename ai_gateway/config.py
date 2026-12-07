@@ -13,11 +13,20 @@ class ConfigModel(BaseModel):
 
 class Route(ConfigModel):
     name: str = Field(min_length=1)
-    provider: Literal["openai", "groq", "openrouter", "together", "custom"] = "custom"
-    api_key: str = Field(min_length=1, repr=False)
-    base_url: str
+    provider: Literal["openai", "anthropic", "groq", "openrouter", "together", "custom", "deploymate"] = "custom"
+    api_key: str = Field(default="", repr=False)
+    base_url: str = ""
+    api_type: Literal["openai", "claude_messages"] = "openai"
+    models: list[str] = Field(default_factory=list)
 
-    @field_validator("name", "api_key")
+    @field_validator("models")
+    @classmethod
+    def valid_models(cls, value: list[str]) -> list[str]:
+        if any(not pattern.strip() or pattern != pattern.strip() for pattern in value):
+            raise ValueError("model patterns must be nonempty without surrounding whitespace")
+        return value
+
+    @field_validator("name")
     @classmethod
     def nonblank(cls, value: str) -> str:
         if not value.strip():
@@ -27,10 +36,21 @@ class Route(ConfigModel):
     @field_validator("base_url")
     @classmethod
     def http_url(cls, value: str) -> str:
+        if not value:
+            return value
         parsed = urlsplit(value)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError("base_url must be an HTTP or HTTPS URL")
         return value.rstrip("/")
+
+    @model_validator(mode="after")
+    def validate_credentials(self) -> Route:
+        if self.provider == "deploymate":
+            if self.api_key or self.base_url:
+                raise ValueError("deploymate routes do not accept credentials or a URL")
+        elif not self.api_key.strip() or not self.base_url:
+            raise ValueError("provider API key and base URL are required")
+        return self
 
 
 class Guardrail(ConfigModel):

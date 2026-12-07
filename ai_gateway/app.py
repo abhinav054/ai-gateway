@@ -5,6 +5,7 @@ import json
 import re
 import secrets
 import logging
+from fnmatch import fnmatchcase
 import time
 from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
@@ -20,6 +21,7 @@ from pydantic import ValidationError
 from .crawler_policy import CrawlerPolicyMiddleware
 from .guardrails import evaluate_guardrails, load_guardrails
 from .config import Gateway, Route
+from . import claude
 from .keys import create_and_store_key, hash_key, provider_base_url, upsert_routing_config
 from .storage import GatewayKey, RoutingConfig, build_guardrail_store, build_key_store, build_usage_store
 
@@ -53,6 +55,7 @@ FORWARDED_REQUEST_HEADERS = {
     "openai-organization",
     "openai-project",
     "idempotency-key",
+    "anthropic-workspace-id",
 }
 
 RATE_LIMIT_HEADER_RE = re.compile(r"(?P<value>\d+(?:\.\d+)?)(?P<unit>ms|s|m|h)")
@@ -133,9 +136,9 @@ def upstream_base_url(upstream: GatewayKey | RoutingConfig | Route) -> str:
 
 
 def resolve_upstream(
-    request: Request, gateway_key: GatewayKey, session: str | None = None
+    request: Request, gateway_key: GatewayKey, session: str | None = None, *, ignore_route_header: bool = False, model: str | None = None
 ) -> GatewayKey | RoutingConfig | Route:
-    route_name = request.headers.get(ROUTE_HEADER)
+    route_name = None if ignore_route_header else request.headers.get(ROUTE_HEADER)
     sandbox = request_gateway(request)
     if gateway_key.gateway_id is not None:
         if sandbox is None:
@@ -150,6 +153,14 @@ def resolve_upstream(
             routes = [available[name] for name in names]
         else:
             routes = list(available.values())
+            if any(route.models for route in routes):
+                matches = [route for route in routes if model and any(fnmatchcase(model, pattern) for pattern in route.models)]
+                if matches:
+                    routes = matches
+                elif sandbox.config.default_route:
+                    routes = [available[sandbox.config.default_route]]
+                else:
+                    routes = [route for route in routes if not route.models]
         if not routes:
             raise HTTPException(status_code=503, detail="Gateway has no configured routes")
         if not sandbox.config.load_balancing_enabled:
@@ -158,7 +169,7 @@ def resolve_upstream(
             if route_name:
                 return routes[0]
             default = sandbox.config.default_route
-            return available[default] if default else min(routes, key=lambda route: route.name)
+            return available[default] if default and available[default] in routes else min(routes, key=lambda route: route.name)
         if not sandbox.config.session_aware:
             session = None
     elif route_name:
@@ -185,6 +196,19 @@ def resolve_upstream(
 
 def request_gateway(request: Request) -> Gateway | None:
     return getattr(getattr(request, "state", None), "gateway", None)
+
+
+def resolve_deploymate_upstream(request: Request, gateway_key: GatewayKey, session: str | None, model: str | None = None) -> Route:
+    default_id = os.getenv("MATE_DEFAULT_GATEWAY_ID", "gw-78b7c2e7ffa8463280177ae71286b7b9")
+    default_gateway = request.app.state.key_store.get_gateway(default_id)
+    if default_gateway is None or default_gateway.id == gateway_key.gateway_id or any(route.provider == "deploymate" for route in default_gateway.routes):
+        raise HTTPException(status_code=503, detail="Deploymate gateway is unavailable")
+    original_gateway = request.state.gateway
+    request.state.gateway = default_gateway
+    try:
+        return resolve_upstream(request, GatewayKey(key_hash=gateway_key.key_hash, name=None, provider=None, api_key=None, base_url=None, gateway_id=default_id), session, ignore_route_header=True, model=model)
+    finally:
+        request.state.gateway = original_gateway
 
 
 def require_admin_token(token: str | None) -> None:
@@ -241,8 +265,10 @@ async def update_gateway(gateway_id: str, body: dict = Body(...), x_admin_token:
     for route in routes:
         if not isinstance(route, dict):
             raise HTTPException(status_code=400, detail="Invalid route")
-        if not isinstance(route.get("name"), str) or not isinstance(route.get("base_url"), str):
+        if not isinstance(route.get("name"), str) or not isinstance(route.get("base_url", ""), str):
             raise HTTPException(status_code=400, detail="Invalid route")
+        if route.get("provider") == "deploymate":
+            continue
         key = route.get("api_key")
         if key is None or isinstance(key, str) and not key.strip():
             stored = stored_routes.get(route.get("name"))
@@ -457,9 +483,15 @@ async def proxy_openai(path: str, request: Request) -> Response:
     body = await request.body()
     request_payload = parse_json_body(body)
     session = session_parameter(request)
-    upstream = resolve_upstream(request, gateway_key, session)
+    requested_model = request_payload.get("model") if request_payload and isinstance(request_payload.get("model"), str) else None
+    upstream = resolve_upstream(request, gateway_key, session, model=requested_model)
+    if isinstance(upstream, Route) and upstream.provider == "deploymate":
+        upstream = resolve_deploymate_upstream(request, gateway_key, session, requested_model)
+    claude_route = isinstance(upstream, Route) and upstream.api_type == "claude_messages"
+    if claude_route and (path != "chat/completions" or request.method != "POST"):
+        raise HTTPException(status_code=400, detail="Claude Messages routes support POST /v1/chat/completions")
     base_url = upstream_base_url(upstream)
-    url = upstream_url(base_url, path)
+    url = claude.messages_url(base_url) if claude_route else upstream_url(base_url, path)
     if request_payload and isinstance(request_payload.get("model"), str):
         model = mantle_model_id(base_url, request_payload["model"])
         request.state.upstream_model = model
@@ -481,15 +513,28 @@ async def proxy_openai(path: str, request: Request) -> Response:
 
     streaming = wants_streaming_response(request, body)
     started = time.monotonic()
-    if streaming and path == "chat/completions" and request_payload is not None:
+    if streaming and not claude_route and path == "chat/completions" and request_payload is not None:
         options = request_payload.get("stream_options")
         if options is None or isinstance(options, dict):
             request_payload["stream_options"] = {**(options or {}), "include_usage": True}
             body = json.dumps(request_payload).encode()
+    headers = upstream_headers(request, upstream)
+    include_usage = bool((request_payload or {}).get("stream_options", {}).get("include_usage")) if isinstance((request_payload or {}).get("stream_options", {}), dict) else False
+    if claude_route:
+        if request_payload is None:
+            raise HTTPException(status_code=400, detail="A JSON chat request is required")
+        try:
+            translated = claude.convert_request(request_payload)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        translated["stream"] = streaming
+        body = json.dumps(translated).encode()
+        headers["content-type"] = "application/json"
+        headers["anthropic-version"] = "2023-06-01"
     try:
         outgoing = client.build_request(
             request.method, url, params=request.query_params.multi_items(),
-            content=body, headers=upstream_headers(request, upstream),
+            content=body, headers=headers,
         )
         response = await client.send(outgoing, stream=streaming)
     except httpx.RequestError as exc:
@@ -510,9 +555,14 @@ async def proxy_openai(path: str, request: Request) -> Response:
                              response_headers=response.headers, response_content=content)
             return Response(content=content, status_code=response.status_code,
                             headers=response_headers(response.headers))
+        response_stream = stream_claude(response, request, upstream, url, started, gateway_key.key_hash, requested_model, include_usage) if claude_route else stream_upstream(response, request, upstream, url, started, gateway_key.key_hash)
+        stream_headers = response_headers(response.headers)
+        if claude_route:
+            for header in ("content-length", "etag", "content-md5", "digest", "content-encoding"):
+                stream_headers.pop(header, None)
         return StreamingResponse(
-            stream_upstream(response, request, upstream, url, started, gateway_key.key_hash),
-            status_code=response.status_code, headers=response_headers(response.headers),
+            response_stream,
+            status_code=response.status_code, headers=stream_headers,
             media_type=response.headers.get("content-type", "text/event-stream"),
         )
 
@@ -520,7 +570,12 @@ async def proxy_openai(path: str, request: Request) -> Response:
                  extract_usage(response.content)[0] or {}, False, response_headers=response.headers,
                  response_content=response.content)
     content = response.content
-    if response.is_success and path == "chat/completions":
+    if claude_route and response.is_success:
+        try:
+            content = json.dumps(claude.completion(response.json(), requested_model)).encode()
+        except (ValueError, KeyError, TypeError):
+            return JSONResponse(status_code=502, content={"error": {"message": "Invalid Claude response", "type": "upstream_error"}})
+    if not claude_route and response.is_success and path == "chat/completions":
         content = normalize_bedrock_tool_names(content, request_payload, base_url)
     upstream = response
     forwarded_headers = response_headers(upstream.headers)
@@ -902,3 +957,29 @@ async def stream_upstream(response, request, route, url, started, key_hash) -> A
             track_usage(request=request, path=request.url.path, key_hash=key_hash,
                         response_content=usage_payload, response_status=response.status_code,
                         response_headers=response.headers)
+
+
+async def stream_claude(response, request, route, url, started, key_hash, model, include_usage) -> AsyncIterator[bytes]:
+    translator = claude.StreamTranslator(model, include_usage)
+    failure = None
+    try:
+        async for line in response.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            try:
+                event = json.loads(line[5:].strip())
+            except (ValueError, TypeError):
+                continue
+            for chunk in translator.event(event):
+                yield chunk
+    except BaseException as exc:
+        failure = type(exc).__name__
+        raise
+    finally:
+        await response.aclose()
+        counts = claude.usage({'input_tokens': translator.input_tokens, 'output_tokens': translator.output_tokens})
+        log_upstream(request, route, url, started, response.status_code, counts, True, response_headers=response.headers, error=failure)
+        if translator.id:
+            track_usage(request=request, path=request.url.path, key_hash=key_hash,
+                        response_content=json.dumps({'model': model, 'usage': counts}).encode(),
+                        response_status=response.status_code, response_headers=response.headers)

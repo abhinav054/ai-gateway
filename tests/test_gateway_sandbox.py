@@ -58,6 +58,23 @@ class GatewaySandboxTests(unittest.TestCase):
         self.assertEqual(reopened.get_key(hash_key(self.token)).gateway_id, "team-a")
         self.assertNotIn("secret", json.dumps(self.sandbox.public_dict()))
 
+    def test_deploymate_uses_default_gateway_without_client_credentials(self):
+        managed = Gateway.model_validate({"id": "managed", "routes": [{"name": "deploymate", "provider": "deploymate"}]})
+        self.store.upsert_gateway(managed)
+        token = create_and_store_key(store=self.store, gateway_id="managed")
+        key = self.store.get_key(hash_key(token))
+        self.request.state.gateway = managed
+        self.request.headers = Headers({"x-llm-route": "deploymate"})
+        with patch.dict("os.environ", {"MATE_DEFAULT_GATEWAY_ID": "team-a"}):
+            self.assertEqual(gateway.resolve_upstream(self.request, key).provider, "deploymate")
+            self.assertTrue(gateway.resolve_deploymate_upstream(self.request, key, "session").api_key.startswith("team-a-secret"))
+            self.assertEqual(self.request.state.gateway.id, "managed")
+        with patch.dict("os.environ", {"MATE_DEFAULT_GATEWAY_ID": "managed"}), self.assertRaises(HTTPException) as error:
+            gateway.resolve_deploymate_upstream(self.request, key, None)
+        self.assertEqual(error.exception.status_code, 503)
+        with self.assertRaises(ValidationError):
+            Gateway.model_validate({"routes": [{"name": "x", "provider": "deploymate", "api_key": "injected"}]})
+
     def test_keys_cannot_join_missing_gateway_or_bypass_routes(self):
         with self.assertRaisesRegex(ValueError, "Unknown gateway"):
             create_and_store_key(store=self.store, gateway_id="missing")
@@ -100,6 +117,28 @@ class GatewaySandboxTests(unittest.TestCase):
         self.request.headers = Headers({"x-llm-route": "one,two"})
         with self.assertRaises(HTTPException):
             gateway.resolve_upstream(self.request, self.key)
+
+    def test_model_routes_and_default_with_or_without_balancing(self):
+        for balancing in (True, False):
+            sandbox = Gateway.model_validate({"id": "team-a", "routes": [
+                {"name": "general", "provider": "openai", "api_key": "a", "base_url": "https://openai.example"},
+                {"name": "claude", "provider": "anthropic", "api_key": "b", "base_url": "https://api.anthropic.com", "models": ["claude-*"]},
+            ], "config": {"default_route": "general", "load_balancing_enabled": balancing}})
+            self.request.state.gateway = sandbox
+            self.assertEqual(gateway.resolve_upstream(self.request, self.key, model="claude-sonnet-4-6").name, "claude")
+            self.assertEqual(gateway.resolve_upstream(self.request, self.key, model="gpt-4").name, "general")
+            self.assertEqual(gateway.resolve_upstream(self.request, self.key).name, "general")
+            self.request.headers = Headers({"x-llm-route": "general"})
+            self.assertEqual(gateway.resolve_upstream(self.request, self.key, model="claude-sonnet-4-6").name, "general")
+            self.request.headers = Headers()
+
+    def test_unmatched_model_never_uses_specialized_route(self):
+        self.request.state.gateway = Gateway.model_validate({"id": "team-a", "routes": [
+            {"name": "claude", "provider": "anthropic", "api_key": "b", "base_url": "https://api.anthropic.com", "models": ["claude-*"]},
+        ]})
+        with self.assertRaises(HTTPException) as exc:
+            gateway.resolve_upstream(self.request, self.key, model="gpt-4")
+        self.assertEqual(exc.exception.status_code, 503)
 
     def test_session_affinity_can_be_disabled(self):
         self.request.state.gateway = definition(session_aware=False)
